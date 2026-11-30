@@ -1,0 +1,385 @@
+%% GENERAR Y EJECUTAR MODELO SIMULINK: CONTROL TERMICO CPU CON PID FIJO
+% =========================================================================
+% Este script construye un modelo Simulink real (.slx), lo abre, lo simula
+% y genera graficos de respuesta.
+%
+% Requisitos:
+%   - MATLAB
+%   - Simulink
+%
+% No requiere Control System Toolbox ni hardware externo.
+%
+% Caso:
+%   - CPU/GPU inicia a 75 °C
+%   - Consigna fija: 65 °C
+%   - Ambiente: 25 °C
+%   - Calor generado: 150 W
+%   - Ventilador PWM: 0 a 100 %
+%   - PID fijo: Kp=8, Ki=0.08, Kd=18
+%
+% El modelo es didactico y simplificado. El MAX6675/termocupla se representa
+% mediante un retardo de medicion equivalente; no se comunica con hardware.
+% =========================================================================
+
+clc;
+fprintf('\n============================================================\n');
+fprintf(' CONSTRUCCION DEL MODELO SIMULINK - PID FIJO CPU/GPU\n');
+fprintf('============================================================\n');
+
+%% 1. COMPROBAR SIMULINK
+if isempty(ver('simulink'))
+    error(['No se detecto Simulink. Instala/habilita Simulink para ' ...
+           'construir y ejecutar el modelo .slx.']);
+end
+
+load_system('simulink');
+
+%% 2. PARAMETROS DEL CASO DE ESTUDIO
+mdl = 'Control_Termico_CPU_PID_Fijo';
+
+% Consigna y condiciones iniciales
+Tref = 65;           % Temperatura objetivo [°C]
+Tinitial = 75;       % Temperatura inicial CPU [°C]
+Tamb = 25;           % Temperatura del aire ambiente [°C]
+
+% Generacion de calor de la CPU/GPU
+Pcpu = 150;          % Potencia termica constante [W]
+
+% Parametros termicos
+Cth = 180;           % Capacidad termica equivalente [J/°C]
+UAmin = 1.2;         % Conductancia termica con ventilador apagado [W/°C]
+dUA = 5.5;           % Incremento de UA entre 0 y 100 % de ventilador [W/°C]
+
+% Modelo simplificado del sensor/termocupla
+tauSensor = 1.5;     % Constante de tiempo equivalente [s]
+
+% PID fijo (no se optimiza)
+Kp = 8.0;
+Ki = 0.08;
+Kd = 18.0;
+Nf = 10;             % Coeficiente del filtro derivativo
+
+% Simulacion
+Tend = 400;          % Tiempo total [s]
+maxStep = 0.2;       % Paso maximo del solver [s]
+tolerance = 1.0;     % Banda para evaluar establecimiento [°C]
+
+% Comprobaciones fisicas basicas
+if Tref <= Tamb
+    error('La consigna debe ser mayor que la temperatura ambiente.');
+end
+if Tinitial <= Tamb
+    warning('La temperatura inicial no supera la temperatura ambiente.');
+end
+UAat100 = UAmin + dUA;
+TsteadyAt100 = Tamb + Pcpu/UAat100;
+if TsteadyAt100 > Tref
+    warning(['Con el ventilador al 100%%, el equilibrio estimado es %.2f °C, ' ...
+             'superior a la consigna %.2f °C. El ventilador podria no tener ' ...
+             'capacidad suficiente.'], TsteadyAt100, Tref);
+end
+
+% Publicar parametros en el workspace base para que Simulink los resuelva.
+parameterNames = {'Tref','Tinitial','Tamb','Pcpu','Cth','UAmin', ...
+                  'dUA','tauSensor','Kp','Ki','Kd','Nf','Tend'};
+for k = 1:numel(parameterNames)
+    assignin('base', parameterNames{k}, eval(parameterNames{k}));
+end
+
+fprintf('\n--- Parametros ---\n');
+fprintf('Consigna: %.1f °C | Temperatura inicial: %.1f °C\n', Tref, Tinitial);
+fprintf('Ambiente: %.1f °C | Calor CPU/GPU: %.1f W\n', Tamb, Pcpu);
+fprintf('PID fijo: Kp=%.3f, Ki=%.3f, Kd=%.3f\n', Kp, Ki, Kd);
+fprintf('Ventilador: 0 a 100 %% PWM\n');
+fprintf('Equilibrio teorico con ventilador al 100%%: %.2f °C\n', ...
+        TsteadyAt100);
+
+%% 3. CERRAR MODELO ANTERIOR Y CREAR UNO NUEVO
+if bdIsLoaded(mdl)
+    close_system(mdl, 0);
+end
+
+% Si existe un archivo previo, se reemplazara al guardar.
+new_system(mdl);
+
+set_param(mdl, ...
+    'StopTime', num2str(Tend), ...
+    'SolverType', 'Variable-step', ...
+    'Solver', 'ode45', ...
+    'MaxStep', num2str(maxStep), ...
+    'ReturnWorkspaceOutputs', 'on', ...
+    'SaveTime', 'on', ...
+    'SaveOutput', 'off');
+
+%% 4. CREAR BLOQUES
+% Coordenadas: [izquierda arriba derecha abajo]
+
+% Fuentes y referencia
+add_block('simulink/Sources/Constant', [mdl '/Consigna_65C'], ...
+    'Value', 'Tref', 'Position', [40 90 105 120]);
+
+add_block('simulink/Sources/Constant', [mdl '/Temperatura_Ambiente'], ...
+    'Value', 'Tamb', 'Position', [420 350 490 380]);
+
+add_block('simulink/Sources/Constant', [mdl '/Calor_Generado_CPU'], ...
+    'Value', 'Pcpu', 'Position', [420 455 490 485]);
+
+add_block('simulink/Sources/Constant', [mdl '/UA_Minimo'], ...
+    'Value', 'UAmin', 'Position', [420 245 490 275]);
+
+% Comparador: temperatura medida - consigna
+add_block('simulink/Math Operations/Sum', [mdl '/Error_Temperatura'], ...
+    'Inputs', '+-', 'IconShape', 'round', ...
+    'Position', [190 85 220 125]);
+
+% PID fijo
+add_block('simulink/Continuous/PID Controller', [mdl '/PID_Fijo'], ...
+    'P', 'Kp', 'I', 'Ki', 'D', 'Kd', 'N', 'Nf', ...
+    'Position', [270 75 365 135]);
+
+% Saturacion PWM
+add_block('simulink/Discontinuities/Saturation', [mdl '/Limite_PWM_0_100'], ...
+    'UpperLimit', '100', 'LowerLimit', '0', ...
+    'Position', [415 85 485 125]);
+
+% Conversion PWM a fraccion de ventilador
+add_block('simulink/Math Operations/Gain', [mdl '/PWM_a_Fraccion'], ...
+    'Gain', '0.01', 'Position', [535 85 605 125]);
+
+% UA(fan) = UAmin + dUA*(PWM/100)
+add_block('simulink/Math Operations/Gain', [mdl '/Efecto_Ventilador_UA'], ...
+    'Gain', 'dUA', 'Position', [650 85 730 125]);
+
+add_block('simulink/Math Operations/Sum', [mdl '/UA_Total'], ...
+    'Inputs', '++', 'Position', [785 205 815 255]);
+
+% Diferencia entre temperatura CPU y ambiente
+add_block('simulink/Math Operations/Sum', [mdl '/Diferencia_Temperatura'], ...
+    'Inputs', '+-', 'Position', [650 345 680 395]);
+
+% Calor extraido = UA total * (Tcpu - Tamb)
+add_block('simulink/Math Operations/Product', [mdl '/Calor_Extraido'], ...
+    'Inputs', '**', 'Position', [865 300 900 350]);
+
+% Balance termico = Pcpu - Qextraido
+add_block('simulink/Math Operations/Sum', [mdl '/Balance_Termico'], ...
+    'Inputs', '+-', 'Position', [965 420 995 470]);
+
+% dT/dt = balance / Cth
+add_block('simulink/Math Operations/Gain', [mdl '/Inversa_Capacidad_Termica'], ...
+    'Gain', '1/Cth', 'Position', [1040 420 1120 470]);
+
+% Integrador: temperatura de la CPU
+add_block('simulink/Continuous/Integrator', [mdl '/Temperatura_CPU'], ...
+    'InitialCondition', 'Tinitial', ...
+    'Position', [1170 420 1205 470]);
+
+% Sensor/sonda simplificada: 1/(tauSensor*s + 1)
+add_block('simulink/Continuous/Transfer Fcn', [mdl '/Sensor_Termocupla_Virtual'], ...
+    'Numerator', '[1]', 'Denominator', '[tauSensor 1]', ...
+    'Position', [1265 85 1370 135]);
+
+% Visualizacion con scopes
+add_block('simulink/Signal Routing/Mux', [mdl '/Mux_Temperatura'], ...
+    'Inputs', '2', 'Position', [1450 195 1455 255]);
+
+add_block('simulink/Sinks/Scope', [mdl '/Scope_Temperatura'], ...
+    'Position', [1515 190 1585 250]);
+
+add_block('simulink/Sinks/Scope', [mdl '/Scope_Ventilador'], ...
+    'Position', [650 15 720 55]);
+
+% Registro de señales para generar graficos MATLAB
+add_block('simulink/Sinks/To Workspace', [mdl '/Guardar_T_CPU'], ...
+    'VariableName', 'T_cpu', 'SaveFormat', 'Timeseries', ...
+    'Position', [1265 470 1375 500]);
+
+add_block('simulink/Sinks/To Workspace', [mdl '/Guardar_T_Sensor'], ...
+    'VariableName', 'T_sensor', 'SaveFormat', 'Timeseries', ...
+    'Position', [1410 85 1520 115]);
+
+add_block('simulink/Sinks/To Workspace', [mdl '/Guardar_PWM'], ...
+    'VariableName', 'fan_pwm', 'SaveFormat', 'Timeseries', ...
+    'Position', [535 145 645 175]);
+
+add_block('simulink/Sinks/To Workspace', [mdl '/Guardar_Consigna'], ...
+    'VariableName', 'referencia', 'SaveFormat', 'Timeseries', ...
+    'Position', [40 145 150 175]);
+
+%% 5. CONECTAR BLOQUES
+% Lazo de control
+add_line(mdl, 'Sensor_Termocupla_Virtual/1', 'Error_Temperatura/1', ...
+    'autorouting', 'on');
+add_line(mdl, 'Consigna_65C/1', 'Error_Temperatura/2', ...
+    'autorouting', 'on');
+add_line(mdl, 'Error_Temperatura/1', 'PID_Fijo/1', ...
+    'autorouting', 'on');
+add_line(mdl, 'PID_Fijo/1', 'Limite_PWM_0_100/1', ...
+    'autorouting', 'on');
+add_line(mdl, 'Limite_PWM_0_100/1', 'PWM_a_Fraccion/1', ...
+    'autorouting', 'on');
+add_line(mdl, 'PWM_a_Fraccion/1', 'Efecto_Ventilador_UA/1', ...
+    'autorouting', 'on');
+
+% UA total = UAmin + dUA * fraccion del ventilador
+add_line(mdl, 'Efecto_Ventilador_UA/1', 'UA_Total/1', ...
+    'autorouting', 'on');
+add_line(mdl, 'UA_Minimo/1', 'UA_Total/2', ...
+    'autorouting', 'on');
+
+% Balance termico
+add_line(mdl, 'Temperatura_CPU/1', 'Diferencia_Temperatura/1', ...
+    'autorouting', 'on');
+add_line(mdl, 'Temperatura_Ambiente/1', 'Diferencia_Temperatura/2', ...
+    'autorouting', 'on');
+add_line(mdl, 'UA_Total/1', 'Calor_Extraido/1', ...
+    'autorouting', 'on');
+add_line(mdl, 'Diferencia_Temperatura/1', 'Calor_Extraido/2', ...
+    'autorouting', 'on');
+add_line(mdl, 'Calor_Generado_CPU/1', 'Balance_Termico/1', ...
+    'autorouting', 'on');
+add_line(mdl, 'Calor_Extraido/1', 'Balance_Termico/2', ...
+    'autorouting', 'on');
+add_line(mdl, 'Balance_Termico/1', 'Inversa_Capacidad_Termica/1', ...
+    'autorouting', 'on');
+add_line(mdl, 'Inversa_Capacidad_Termica/1', 'Temperatura_CPU/1', ...
+    'autorouting', 'on');
+
+% Sensor de temperatura y realimentacion
+add_line(mdl, 'Temperatura_CPU/1', 'Sensor_Termocupla_Virtual/1', ...
+    'autorouting', 'on');
+
+% Scope de temperatura: temperatura real y referencia
+add_line(mdl, 'Temperatura_CPU/1', 'Mux_Temperatura/1', ...
+    'autorouting', 'on');
+add_line(mdl, 'Consigna_65C/1', 'Mux_Temperatura/2', ...
+    'autorouting', 'on');
+add_line(mdl, 'Mux_Temperatura/1', 'Scope_Temperatura/1', ...
+    'autorouting', 'on');
+
+% Scope del ventilador
+add_line(mdl, 'Limite_PWM_0_100/1', 'Scope_Ventilador/1', ...
+    'autorouting', 'on');
+
+% Registros de datos
+add_line(mdl, 'Temperatura_CPU/1', 'Guardar_T_CPU/1', ...
+    'autorouting', 'on');
+add_line(mdl, 'Sensor_Termocupla_Virtual/1', 'Guardar_T_Sensor/1', ...
+    'autorouting', 'on');
+add_line(mdl, 'Limite_PWM_0_100/1', 'Guardar_PWM/1', ...
+    'autorouting', 'on');
+add_line(mdl, 'Consigna_65C/1', 'Guardar_Consigna/1', ...
+    'autorouting', 'on');
+
+%% 6. ACTUALIZAR Y GUARDAR EL MODELO SLX
+set_param(mdl, 'SimulationCommand', 'update');
+
+modelFile = fullfile(pwd, [mdl '.slx']);
+save_system(mdl, modelFile);
+
+fprintf('\nModelo Simulink creado correctamente:\n%s\n', modelFile);
+
+%% 7. ABRIR EL DIAGRAMA Y EJECUTAR LA SIMULACION
+open_system(mdl);
+
+fprintf('\nEjecutando simulacion durante %.1f segundos...\n', Tend);
+simOut = sim(mdl);
+
+%% 8. RECUPERAR RESULTADOS DE SIMULINK
+Tcpu_ts = simOut.get('T_cpu');
+Tsensor_ts = simOut.get('T_sensor');
+fan_ts = simOut.get('fan_pwm');
+ref_ts = simOut.get('referencia');
+
+[tCpu, Tcpu] = localExtractTimeseries(Tcpu_ts);
+[tSensor, Tsensor] = localExtractTimeseries(Tsensor_ts);
+[tFan, fanPWM] = localExtractTimeseries(fan_ts);
+[tRef, refData] = localExtractTimeseries(ref_ts);
+
+%% 9. GRAFICAR RESPUESTA DEL SISTEMA
+fig = figure('Color', 'w', ...
+    'Name', 'Respuesta del control termico CPU - PID fijo');
+
+subplot(2,1,1);
+plot(tCpu, Tcpu, 'b', 'LineWidth', 1.8);
+hold on;
+plot(tSensor, Tsensor, 'Color', [0.2 0.6 0.2], ...
+    'LineStyle', ':', 'LineWidth', 1.2);
+plot(tRef, refData, 'r--', 'LineWidth', 1.5);
+plot([tCpu(1) tCpu(end)], [Tref+tolerance Tref+tolerance], ...
+    'k:', 'LineWidth', 0.9);
+plot([tCpu(1) tCpu(end)], [Tref-tolerance Tref-tolerance], ...
+    'k:', 'LineWidth', 0.9);
+grid on;
+xlabel('Tiempo [s]');
+ylabel('Temperatura [°C]');
+title('Respuesta de temperatura de CPU');
+legend('Temperatura CPU', 'Sensor virtual', 'Referencia', ...
+    'Location', 'best');
+
+subplot(2,1,2);
+stairs(tFan, fanPWM, 'm', 'LineWidth', 1.6);
+grid on;
+xlabel('Tiempo [s]');
+ylabel('PWM ventilador [%]');
+title('Accion de control: velocidad del ventilador');
+ylim([-5 105]);
+
+%% 10. METRICAS SENCILLAS
+maxTemp = max(Tcpu);
+finalTemp = Tcpu(end);
+finalError = abs(Tref - finalTemp);
+
+outside = find(abs(Tcpu - Tref) > tolerance);
+if isempty(outside)
+    settlingTime = 0;
+elseif outside(end) < numel(tCpu)
+    settlingTime = tCpu(outside(end)+1);
+else
+    settlingTime = NaN;
+end
+
+fprintf('\n============================================================\n');
+fprintf(' RESULTADOS DE LA SIMULACION\n');
+fprintf('============================================================\n');
+fprintf('Temperatura maxima: %.2f °C\n', maxTemp);
+fprintf('Temperatura final: %.2f °C\n', finalTemp);
+fprintf('Error final: %.2f °C\n', finalError);
+fprintf('PWM medio del ventilador: %.2f %%\n', mean(fanPWM));
+if isnan(settlingTime)
+    fprintf('No se establecio dentro de ±%.1f °C durante la simulacion.\n', ...
+        tolerance);
+else
+    fprintf('Tiempo de establecimiento (±%.1f °C): %.2f s\n', ...
+        tolerance, settlingTime);
+end
+
+%% 11. GUARDAR GRAFICO Y DATOS
+saveas(fig, fullfile(pwd, 'Respuesta_Control_Termico_PID_Fijo.png'));
+save(fullfile(pwd, 'Resultados_Control_Termico_PID_Fijo.mat'), ...
+    'Tref', 'Tinitial', 'Tamb', 'Pcpu', 'Cth', 'UAmin', 'dUA', ...
+    'Kp', 'Ki', 'Kd', 'Tcpu', 'Tsensor', 'fanPWM', ...
+    'tCpu', 'tSensor', 'tFan', 'tRef', 'refData', ...
+    'maxTemp', 'finalTemp', 'finalError', 'settlingTime');
+
+fprintf('\nArchivos generados:\n');
+fprintf('1) %s\n', modelFile);
+fprintf('2) Respuesta_Control_Termico_PID_Fijo.png\n');
+fprintf('3) Resultados_Control_Termico_PID_Fijo.mat\n');
+fprintf('\nEl diagrama Simulink queda abierto para inspeccionarlo.\n');
+
+%% FUNCION LOCAL PARA EXTRAER DATOS TIMESERIES
+function [t, y] = localExtractTimeseries(ts)
+    if isa(ts, 'timeseries')
+        t = ts.Time;
+        y = squeeze(ts.Data);
+    elseif isstruct(ts) && isfield(ts, 'time') && isfield(ts, 'signals')
+        t = ts.time;
+        y = squeeze(ts.signals.values);
+    else
+        error(['No se pudo interpretar una señal To Workspace. ' ...
+               'Comprueba que SaveFormat sea Timeseries.']);
+    end
+    t = t(:);
+    y = y(:);
+end
